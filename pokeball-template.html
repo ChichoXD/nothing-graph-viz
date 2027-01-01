@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pokeball Graph Visualizer</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Courier New', monospace;
+            background: #1a1a1a;
+            color: #FFF6E3;
+            overflow: hidden;
+        }
+        #canvas { display: block; width: 100%; height: 100vh; }
+        #info {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            background: rgba(26, 26, 26, 0.9);
+            padding: 20px;
+            border-radius: 12px;
+            border: 1px solid #262626;
+            max-width: 320px;
+            font-size: 12px;
+            line-height: 1.6;
+            max-height: 90vh;
+            overflow-y: auto;
+        }
+        #info h2 { font-size: 16px; margin-bottom: 10px; color: #FFF6E3; }
+        #stats { font-size: 11px; color: #999; }
+        .stat-line { margin: 5px 0; }
+        .red { color: #E60012; }
+        .white { color: #FFF6E3; }
+        .black { color: #6699ff; }
+        .community-item { font-size: 10px; margin: 3px 0; padding-left: 8px; border-left: 2px solid #333; }
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            text-align: center;
+            z-index: 100;
+        }
+        .spinner {
+            border: 3px solid #262626;
+            border-top: 3px solid #FFF6E3;
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 1s linear infinite;
+            margin: 0 auto 20px;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        #tooltip {
+            position: absolute;
+            display: none;
+            background: rgba(26, 26, 26, 0.95);
+            border: 1px solid #444;
+            border-radius: 6px;
+            padding: 8px 12px;
+            font-size: 11px;
+            pointer-events: none;
+            z-index: 200;
+            max-width: 280px;
+        }
+    </style>
+</head>
+<body>
+    <div id="loading">
+        <div class="spinner"></div>
+        <p>Cargando grafo de conocimiento...</p>
+    </div>
+    <div id="info" style="display:none;">
+        <h2>🔴 POKEBALL GRAPH ⚪</h2>
+        <div id="stats"></div>
+    </div>
+    <div id="tooltip"></div>
+
+    <!-- __GRAPH_DATA_PLACEHOLDER__ -->
+    <script>
+        // Three.js scene setup
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x1a1a1a);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 10000);
+        camera.position.set(0, 100, 700);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        const controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.05;
+        controls.autoRotate = true;
+        controls.autoRotateSpeed = 1.2;
+
+        // Luces
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+        scene.add(ambientLight);
+        const pointLight = new THREE.PointLight(0xffffff, 0.8);
+        pointLight.position.set(500, 500, 500);
+        scene.add(pointLight);
+
+        // Grupo aparte para los nodos de datos: la cáscara decorativa (drawShell) también usa
+        // SphereGeometry, así que filtrar por tipo de geometría enganchaba la cáscara en el
+        // raycaster del tooltip y en las líneas de conexión — de ahí el "undefined" al pasar el
+        // ratón por encima. Con un grupo propio, solo los nodos reales entran en esas consultas.
+        const nodeGroup = new THREE.Group();
+        scene.add(nodeGroup);
+
+        // El grafo va incrustado en el propio HTML (window.__GRAPH_DATA__), no por fetch:
+        // abierto como file:// local, fetch() de un JSON vecino falla por CORS en Chrome/Edge.
+        function loadGraph() {
+            try {
+                const graphData = window.__GRAPH_DATA__;
+                if (!graphData) throw new Error('Datos del grafo no encontrados en el HTML');
+                const nodes = graphData.nodes || [];
+
+                createPokeballLayout(nodes);
+                document.getElementById('loading').style.display = 'none';
+                document.getElementById('info').style.display = 'block';
+            } catch (error) {
+                document.getElementById('loading').innerHTML =
+                    '<p style="color: #E60012;">❌ Error cargando el grafo</p>' +
+                    '<p style="font-size: 11px; margin-top: 10px;">' + error.message + '</p>';
+                console.error('Error:', error);
+            }
+        }
+
+        /**
+         * Geometría real de pokeball: rojo arriba, blanco abajo, banda negra en el ecuador,
+         * botón blanco con aro negro delante. La primera versión pintaba "rojo arriba / azul
+         * abajo" sin banda ni botón — no se leía como pokeball, se leía como dos anillos. Esta
+         * paleta y esta geometría (coordenadas esféricas reales, no dos aros planos) son lo que
+         * hace falta para que de verdad parezca una pokeball desde cualquier ángulo.
+         *
+         * Los datos siguen siendo reales: cada comunidad real (Leiden, vía graphify) ocupa su
+         * propio sector de longitud dentro de su hemisferio — el código que de verdad está
+         * relacionado, por ejemplo todo `pokemon/`, aparece junto en la esfera, no disperso. Y
+         * el botón central son los nodos más conectados: los puntos de paso reales del grafo,
+         * no una decoración — es lo único que tiene sentido poner en el centro de un aparato.
+         */
+        const SPHERE_RADIUS = 280;
+        const EQUATOR_HALF_ANGLE = 0.16;   // banda negra: ~9° a cada lado del ecuador
+        const BUTTON_ANGLE = 0.42;         // radio angular del botón blanco, centrado al frente
+        const FRONT_THETA = -Math.PI / 2;  // longitud que mira a la cámara al empezar
+
+        function createPokeballLayout(nodes) {
+            const nodeDegrees = new Map();
+            nodes.forEach(node => nodeDegrees.set(node.id, node.neighbors?.length || 0));
+
+            const sortedByDegree = [...nodes].sort((a, b) =>
+                (nodeDegrees.get(b.id) || 0) - (nodeDegrees.get(a.id) || 0)
+            );
+            const centerCount = Math.ceil(nodes.length * 0.08);
+            const hubIds = new Set(sortedByDegree.slice(0, centerCount).map(n => n.id));
+            const hubNodes = sortedByDegree.slice(0, centerCount);
+            const peripheryNodes = nodes.filter(n => !hubIds.has(n.id));
+
+            const byCommunity = new Map();
+            peripheryNodes.forEach(node => {
+                const c = node.community ?? 'sin_comunidad';
+                if (!byCommunity.has(c)) byCommunity.set(c, []);
+                byCommunity.get(c).push(node);
+            });
+            const communityGroups = [...byCommunity.entries()].sort((a, b) => b[1].length - a[1].length);
+
+            // Alternar comunidades entre hemisferio rojo (arriba) y blanco (abajo), de mayor a
+            // menor, para que ambos queden equilibrados en número de nodos.
+            const redGroups = [];
+            const whiteGroups = [];
+            let redTotal = 0, whiteTotal = 0;
+            communityGroups.forEach(group => {
+                if (redTotal <= whiteTotal) { redGroups.push(group); redTotal += group[1].length; }
+                else { whiteGroups.push(group); whiteTotal += group[1].length; }
+            });
+
+            drawShell();
+            placeCap(redGroups, 0, Math.PI / 2 - EQUATOR_HALF_ANGLE, 0.0);   // rojo: casquete superior
+            placeCap(whiteGroups, Math.PI / 2 + EQUATOR_HALF_ANGLE, Math.PI, 0.1); // blanco: casquete inferior
+            placeButton(hubNodes);
+
+            drawConnections(nodes, 0.05);
+
+            updateStats({ total: nodes.length, red: redTotal, white: whiteTotal, button: hubNodes.length, communityGroups });
+        }
+
+        // Cáscara translúcida decorativa: es lo que hace que la forma se lea como pokeball desde
+        // lejos, antes incluso de fijarte en los nodos. Los datos van encima, no sustituyen esto.
+        function drawShell() {
+            const redShell = new THREE.Mesh(
+                new THREE.SphereGeometry(SPHERE_RADIUS - 2, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2 - EQUATOR_HALF_ANGLE),
+                new THREE.MeshBasicMaterial({ color: 0xE60012, transparent: true, opacity: 0.06, side: THREE.DoubleSide })
+            );
+            scene.add(redShell);
+
+            const whiteShell = new THREE.Mesh(
+                new THREE.SphereGeometry(SPHERE_RADIUS - 2, 32, 16, 0, Math.PI * 2, Math.PI / 2 + EQUATOR_HALF_ANGLE, Math.PI / 2 - EQUATOR_HALF_ANGLE),
+                new THREE.MeshBasicMaterial({ color: 0xFFF6E3, transparent: true, opacity: 0.05, side: THREE.DoubleSide })
+            );
+            scene.add(whiteShell);
+
+            const band = new THREE.Mesh(
+                new THREE.TorusGeometry(SPHERE_RADIUS, 6, 8, 48),
+                new THREE.MeshBasicMaterial({ color: 0x111111 })
+            );
+            band.rotation.x = Math.PI / 2;
+            scene.add(band);
+        }
+
+        // Cada comunidad = un sector de longitud propio dentro de su casquete (rojo o blanco),
+        // con un tono ligeramente distinto (misma familia de color, luminosidad distinta) para
+        // que se distinga a simple vista dónde acaba una comunidad y empieza otra.
+        function placeCap(groups, phiMin, phiMax, hueBase) {
+            const totalNodes = groups.reduce((sum, [, nodes]) => sum + nodes.length, 0) || 1;
+            let thetaCursor = FRONT_THETA + BUTTON_ANGLE; // deja hueco libre para el botón
+
+            groups.forEach(([communityId, nodes], groupIdx) => {
+                const thetaSpan = (nodes.length / totalNodes) * (Math.PI * 2 - BUTTON_ANGLE * 2);
+                const lightness = 0.42 + (groupIdx % 5) * 0.07;
+                const color = new THREE.Color().setHSL(hueBase, hueBase === 0 ? 0.78 : 0.15, lightness);
+
+                nodes.forEach((node, idx) => {
+                    const theta = thetaCursor + (idx / nodes.length) * thetaSpan;
+                    const phi = phiMin + Math.random() * (phiMax - phiMin);
+                    const r = SPHERE_RADIUS * (0.9 + Math.random() * 0.15);
+                    const x = r * Math.sin(phi) * Math.cos(theta);
+                    const y = r * Math.cos(phi);
+                    const z = r * Math.sin(phi) * Math.sin(theta);
+                    addSphere(x, y, z, color, node, String(communityId));
+                });
+
+                thetaCursor += thetaSpan;
+            });
+        }
+
+        // El botón: los nodos más conectados del grafo, en el hueco delantero de la banda —
+        // el sitio real de un botón de pokeball, no un adorno flotante en medio de la esfera.
+        function placeButton(nodes) {
+            const white = new THREE.Color(0xFFF6E3);
+            nodes.forEach(node => {
+                const theta = FRONT_THETA + (Math.random() - 0.5) * BUTTON_ANGLE * 1.3;
+                const phi = Math.PI / 2 + (Math.random() - 0.5) * BUTTON_ANGLE * 1.3;
+                const r = SPHERE_RADIUS * (0.97 + Math.random() * 0.08);
+                const x = r * Math.sin(phi) * Math.cos(theta);
+                const y = r * Math.cos(phi);
+                const z = r * Math.sin(phi) * Math.sin(theta);
+                addSphere(x, y, z, white, node, 'botón (hub)');
+            });
+        }
+
+        function addSphere(x, y, z, color, node, communityLabel) {
+            const geometry = new THREE.SphereGeometry(4, 8, 8);
+            const material = new THREE.MeshStandardMaterial({
+                color, emissive: color, emissiveIntensity: 0.25, metalness: 0.5, roughness: 0.5
+            });
+            const sphere = new THREE.Mesh(geometry, material);
+            sphere.position.set(x, y, z);
+            sphere.userData = {
+                id: node.id,
+                label: node.label || node.id,
+                file: node.source_file || '',
+                community: communityLabel
+            };
+            nodeGroup.add(sphere);
+        }
+
+        function drawConnections(nodes, sampleRate) {
+            const material = new THREE.LineBasicMaterial({ color: 0x555555, transparent: true, opacity: 0.12 });
+            const meshes = nodeGroup.children;
+            const sampleSize = Math.max(1, Math.floor(meshes.length * sampleRate));
+            for (let i = 0; i < sampleSize; i++) {
+                const a = meshes[Math.floor(Math.random() * meshes.length)];
+                const b = meshes[Math.floor(Math.random() * meshes.length)];
+                if (a !== b) {
+                    const geometry = new THREE.BufferGeometry().setFromPoints([a.position, b.position]);
+                    scene.add(new THREE.Line(geometry, material));
+                }
+            }
+        }
+
+        function updateStats(stats) {
+            const topCommunities = stats.communityGroups
+                .slice(0, 6)
+                .map(([id, nodes]) => {
+                    const sample = nodes[0]?.source_file || '';
+                    const folder = sample.split('/').slice(0, -1).join('/') || sample;
+                    return `<div class="community-item">#${id} · ${nodes.length} nodos · <span style="color:#888">${folder}</span></div>`;
+                }).join('');
+
+            document.getElementById('stats').innerHTML = `
+                <div class="stat-line">📊 Total nodos: <strong>${stats.total}</strong></div>
+                <div class="stat-line"><span class="red">🔴 Casquete superior</span>: ${stats.red}</div>
+                <div class="stat-line"><span class="white">⚪ Casquete inferior</span>: ${stats.white}</div>
+                <div class="stat-line"><span class="white">🔘 Botón (hub)</span>: ${stats.button}</div>
+                <div class="stat-line" style="margin-top: 10px; border-top: 1px solid #333; padding-top: 10px;">
+                    🏘️ Comunidades reales: <strong>${stats.communityGroups.length}</strong>
+                </div>
+                <div style="margin-top: 6px;">${topCommunities}</div>
+                <div class="stat-line" style="font-size: 10px; margin-top: 10px; color: #666;">
+                    💡 Arrastra para rotar · Scroll para zoom
+                </div>
+            `;
+        }
+
+        // Tooltip al pasar el ratón sobre un nodo
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+        renderer.domElement.addEventListener('mousemove', (event) => {
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+            raycaster.setFromCamera(mouse, camera);
+            const meshes = nodeGroup.children;
+            const hits = raycaster.intersectObjects(meshes);
+            const tooltip = document.getElementById('tooltip');
+            if (hits.length > 0) {
+                const data = hits[0].object.userData;
+                tooltip.style.display = 'block';
+                tooltip.style.left = (event.clientX + 12) + 'px';
+                tooltip.style.top = (event.clientY + 12) + 'px';
+                tooltip.innerHTML = `<strong>${data.label}</strong><br>${data.file}<br><span style="color:#888">comunidad ${data.community}</span>`;
+            } else {
+                tooltip.style.display = 'none';
+            }
+        });
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        loadGraph();
+        animate();
+    </script>
+</body>
+</html>

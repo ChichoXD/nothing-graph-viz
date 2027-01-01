@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>N — Graph Visualizer</title>
+    <link href="https://fonts.googleapis.com/css2?family=VT323&display=swap" rel="stylesheet">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'VT323', 'Courier New', monospace;
+            background: #000000;
+            color: #f5f0e8;
+            overflow: hidden;
+        }
+        #info {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            background: rgba(0, 0, 0, 0.88);
+            padding: 20px;
+            border-radius: 14px;
+            border: 1px solid #262626;
+            max-width: 320px;
+            font-size: 17px;
+            line-height: 1.5;
+            max-height: 90vh;
+            overflow-y: auto;
+        }
+        #info h2 {
+            font-size: 22px;
+            margin-bottom: 12px;
+            color: #d71920;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+        }
+        #stats { color: #8a8a8a; }
+        .stat-line { margin: 5px 0; }
+        .accent { color: #d71920; }
+        .warm { color: #f5f0e8; }
+        .community-item {
+            font-size: 15px;
+            margin: 3px 0;
+            padding-left: 8px;
+            border-left: 2px solid #262626;
+        }
+        #loading {
+            position: absolute;
+            top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            text-align: center;
+            z-index: 100;
+            font-size: 18px;
+        }
+        .spinner {
+            border: 2px solid #262626;
+            border-top: 2px solid #d71920;
+            border-radius: 50%;
+            width: 36px; height: 36px;
+            animation: spin 1s linear infinite;
+            margin: 0 auto 20px;
+        }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        #tooltip {
+            position: absolute;
+            display: none;
+            background: rgba(0, 0, 0, 0.95);
+            border: 1px solid #3c3c3c;
+            border-radius: 8px;
+            padding: 8px 12px;
+            font-size: 15px;
+            pointer-events: none;
+            z-index: 200;
+            max-width: 300px;
+        }
+    </style>
+</head>
+<body>
+    <div id="loading">
+        <div class="spinner"></div>
+        <p>Cargando grafo...</p>
+    </div>
+    <div id="info" style="display:none;">
+        <h2>N</h2>
+        <div id="stats"></div>
+    </div>
+    <div id="tooltip"></div>
+
+    <!-- __GRAPH_DATA_PLACEHOLDER__ -->
+    <script>
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x000000);
+
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 10000);
+        camera.position.set(0, 0, 620); // se recoloca en fitCameraToN() al saber el tamaño real
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        document.body.appendChild(renderer.domElement);
+
+        const controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.05;
+        controls.autoRotate = true;
+        controls.autoRotateSpeed = 0.9;
+
+        scene.add(new THREE.AmbientLight(0xffffff, 0.75));
+        const key = new THREE.PointLight(0xffffff, 0.5);
+        key.position.set(300, 400, 600);
+        scene.add(key);
+
+        // Grupo aparte para los nodos de datos: el raycaster del tooltip y las líneas de
+        // conexión solo deben ver nodos reales, nunca geometría decorativa.
+        const nodeGroup = new THREE.Group();
+        scene.add(nodeGroup);
+
+        /* ---------------------------------------------------------------------------
+         * La letra N como matriz de LEDs.
+         *
+         * Primer intento (descartado): colocar los nodos recorriendo cada barra con un
+         * parámetro continuo y encajarlos después a la celda libre más cercana. Falla por
+         * una razón de cuentas, no de estilo: 456 nodos querían entrar en la barra
+         * izquierda, donde solo caben ~80 celdas, así que la búsqueda de hueco los
+         * empujaba cada vez más lejos y la N se deshacía en una nube. Verificado en
+         * pantalla antes de tirarlo.
+         *
+         * Lo correcto es al revés: primero se RASTERIZA la N —se calcula qué celdas de la
+         * rejilla caen dentro del trazo— y solo entonces se reparten los nodos entre esas
+         * celdas. Así se sabe de antemano cuántos huecos hay, la resolución se sube hasta
+         * que quepan todos, y ningún nodo acaba fuera de la letra.
+         * --------------------------------------------------------------------------- */
+
+        const CELL = 12;          // separación entre LEDs, en unidades de escena
+        // Solo dos capas de fondo: con cuatro, los nodos de distinta profundidad caen en la
+        // misma posición vista de frente y se tapan entre sí — se veía un cuarto de la
+        // rejilla. Con dos capas y una malla 2D más densa se ven casi el doble de LEDs
+        // distintos, que es lo que hace que se lea como matriz y no como trazo macizo.
+        const DEPTH = 2;
+        // El grosor va en proporción al ancho, no en celdas fijas: al subir la resolución
+        // para que quepan más nodos, un grosor fijo adelgazaba la letra hasta deformarla.
+        const STROKE_RATIO = 0.13;
+
+        // Distancia de un punto a un segmento. Es lo que decide si una celda cae dentro
+        // del trazo, y a cuál de las tres barras pertenece.
+        function distToSegment(px, py, x1, y1, x2, y2) {
+            const dx = x2 - x1, dy = y2 - y1;
+            const len2 = dx * dx + dy * dy;
+            let t = len2 === 0 ? 0 : ((px - x1) * dx + (py - y1) * dy) / len2;
+            t = Math.max(0, Math.min(1, t));
+            return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+        }
+
+        // Devuelve las celdas de la rejilla que forman la N a esta resolución.
+        function rasterizeN(cols, rows) {
+            const HW = cols / 2, HH = rows / 2;
+            const strokeW = cols * STROKE_RATIO;
+            // Las tres barras de la N. Y crece hacia arriba, así que la diagonal baja de
+            // la esquina superior izquierda a la inferior derecha.
+            const segments = [
+                ['left',     -HW, -HH, -HW,  HH],
+                ['diagonal', -HW,  HH,  HW, -HH],
+                ['right',     HW, -HH,  HW,  HH]
+            ];
+            const cells = [];
+            for (let j = -HH; j <= HH; j++) {
+                for (let i = -HW; i <= HW; i++) {
+                    let owner = null, best = Infinity;
+                    for (const seg of segments) {
+                        const d = distToSegment(i, j, seg[1], seg[2], seg[3], seg[4]);
+                        if (d < best) { best = d; owner = seg[0]; }
+                    }
+                    if (best <= strokeW / 2) {
+                        for (let k = 0; k < DEPTH; k++) {
+                            cells.push({ i: i, j: j, k: k, stroke: owner });
+                        }
+                    }
+                }
+            }
+            return cells;
+        }
+
+        // Sube la resolución hasta que la N tenga al menos tantas celdas como nodos.
+        // La proporción alto/ancho se mantiene (~1.7) para que la letra no se deforme.
+        function rasterizeForCount(nodeCount) {
+            var cols = 12;
+            for (var attempt = 0; attempt < 40; attempt++) {
+                var rows = Math.round(cols * 1.7);
+                var cells = rasterizeN(cols, rows);
+                if (cells.length >= nodeCount) return { cells: cells, cols: cols, rows: rows };
+                cols += 2;
+            }
+            var finalRows = Math.round(cols * 1.7);
+            return { cells: rasterizeN(cols, finalRows), cols: cols, rows: finalRows };
+        }
+
+        function loadGraph() {
+            try {
+                const graphData = window.__GRAPH_DATA__;
+                if (!graphData) throw new Error('Datos del grafo no encontrados en el HTML');
+                createNLayout(graphData.nodes || []);
+                document.getElementById('loading').style.display = 'none';
+                document.getElementById('info').style.display = 'block';
+            } catch (error) {
+                document.getElementById('loading').innerHTML =
+                    '<p class="accent">Error cargando el grafo</p>' +
+                    '<p style="font-size:15px;margin-top:10px;">' + error.message + '</p>';
+                console.error(error);
+            }
+        }
+
+        // La rejilla se dimensiona por el número de nodos, así que la N no mide siempre lo
+        // mismo: un grafo el doble de grande da una letra más alta. La cámara se recoloca a
+        // partir del tamaño real para que quepa entera sea cual sea el grafo, en vez de
+        // dejar una distancia fija que solo encuadra bien un tamaño concreto.
+        // Elige `count` celdas de `cells` repartidas de forma natural, no por salto uniforme
+        // (que produce muaré contra el orden por filas). Baraja con un generador propio de
+        // semilla fija en vez de Math.random: el resultado tiene que ser idéntico en cada
+        // recarga para que dos capturas del mismo grafo se puedan comparar.
+        function pickCells(cells, count) {
+            if (count >= cells.length) return cells.slice();
+            const pool = cells.slice();
+            let seed = 20260822;
+            const rand = () => {
+                // LCG de parámetros clásicos (Numerical Recipes)
+                seed = (seed * 1664525 + 1013904223) >>> 0;
+                return seed / 4294967296;
+            };
+            // Fisher-Yates parcial: solo hacen falta los `count` primeros
+            for (let i = 0; i < count; i++) {
+                const j = i + Math.floor(rand() * (pool.length - i));
+                const tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp;
+            }
+            // Devolver en orden de posición para que el trazo se dibuje de abajo arriba
+            return pool.slice(0, count).sort((a, b) => (a.j - b.j) || (a.i - b.i) || (a.k - b.k));
+        }
+
+        function fitCameraToN(grid) {
+            const height = grid.rows * CELL;
+            const width = grid.cols * CELL;
+            const fovRad = camera.fov * Math.PI / 180;
+            const distForHeight = (height / 2) / Math.tan(fovRad / 2);
+            const distForWidth = (width / 2) / Math.tan(fovRad / 2) / camera.aspect;
+            const dist = Math.max(distForHeight, distForWidth) * 1.25; // 25% de margen
+            camera.position.set(0, 0, dist);
+            controls.target.set(0, 0, 0);
+            controls.update();
+        }
+
+        function createNLayout(nodes) {
+            // Los nodos más conectados van en rojo: en un aparato, el rojo señala estado, y
+            // "ser un punto de paso del grafo" es el único estado real que tiene un nodo.
+            // Misma regla que sigue el tema de Obsidian, no una decisión suelta.
+            const byDegree = [...nodes].sort((a, b) =>
+                (b.neighbors?.length || 0) - (a.neighbors?.length || 0)
+            );
+            const hubCount = Math.ceil(nodes.length * 0.07);
+            const hubIds = new Set(byDegree.slice(0, hubCount).map(n => n.id));
+
+            // La rejilla se dimensiona a partir del número de nodos, no al revés.
+            const grid = rasterizeForCount(nodes.length);
+            const cellsByStroke = { left: [], diagonal: [], right: [] };
+            grid.cells.forEach(c => cellsByStroke[c.stroke].push(c));
+
+            // Dentro de cada barra, ordenar las celdas por posición para que al rellenarlas
+            // en orden el trazo se dibuje de forma continua y no a saltos.
+            Object.values(cellsByStroke).forEach(list => {
+                list.sort((a, b) => (a.j - b.j) || (a.i - b.i) || (a.k - b.k));
+            });
+
+            // Agrupar por comunidad real (Leiden, vía graphify) y repartir comunidades
+            // ENTERAS entre las tres barras: así el código relacionado no queda partido.
+            // Cada barra recibe según el hueco que le queda libre, para que ninguna se
+            // sature mientras otra queda vacía.
+            const byCommunity = new Map();
+            nodes.forEach(n => {
+                const c = n.community ?? 'sin_comunidad';
+                if (!byCommunity.has(c)) byCommunity.set(c, []);
+                byCommunity.get(c).push(n);
+            });
+            const groups = [...byCommunity.entries()].sort((a, b) => b[1].length - a[1].length);
+
+            const assigned = { left: [], diagonal: [], right: [] };
+            const used = { left: 0, diagonal: 0, right: 0 };
+            groups.forEach(entry => {
+                const groupNodes = entry[1];
+                // A la barra con más capacidad libre en proporción a su tamaño
+                const pick = ['left', 'diagonal', 'right'].reduce((best, name) => {
+                    const freeHere = cellsByStroke[name].length - used[name];
+                    const freeBest = cellsByStroke[best].length - used[best];
+                    return freeHere > freeBest ? name : best;
+                });
+                assigned[pick].push(entry);
+                used[pick] += groupNodes.length;
+            });
+
+            let placed = 0, dropped = 0;
+            const perStroke = {};
+            ['left', 'diagonal', 'right'].forEach(name => {
+                const cells = cellsByStroke[name];
+                const strokeNodes = assigned[name].flatMap(entry => entry[1]);
+                perStroke[name] = strokeNodes.length;
+
+                // Qué LEDs quedan encendidos.
+                //
+                // El reparto obvio —coger una celda de cada N con salto uniforme— produce
+                // muaré: como las celdas van ordenadas fila a fila, un salto constante se
+                // sincroniza con el ancho de la fila y dibuja rayas diagonales que no
+                // significan nada. Se veía en pantalla y parecía un defecto de render.
+                //
+                // En su lugar se barajan las celdas con un generador determinista, se cogen
+                // tantas como nodos haya, y se vuelven a ordenar por posición. Los huecos
+                // quedan repartidos de forma natural por toda la barra —como una matriz de
+                // LEDs con algunos apagados— y el resultado es el mismo en cada recarga,
+                // que hace falta para poder comparar dos capturas del mismo grafo.
+                const chosen = pickCells(cells, strokeNodes.length);
+                strokeNodes.forEach((node, idx) => {
+                    const cell = chosen[idx];
+                    if (!cell) { dropped++; return; }
+                    addNode(
+                        { x: cell.i * CELL, y: cell.j * CELL, z: (cell.k - (DEPTH - 1) / 2) * CELL },
+                        node, hubIds.has(node.id), name
+                    );
+                    placed++;
+                });
+
+            });
+
+            fitCameraToN(grid);
+            drawConnections(0.03);
+            updateStats({
+                total: nodes.length, placed, dropped, hubs: hubCount,
+                groups, perStroke, grid
+            });
+        }
+
+        function addNode(pos, node, isHub, strokeName) {
+            const color = isHub ? new THREE.Color(0xd71920) : new THREE.Color(0xf5f0e8);
+            // Radio por debajo de la mitad de CELL para que quede aire entre LEDs: si se
+            // tocan, la matriz se lee como un trazo macizo y se pierde la rejilla. El hub va
+            // algo mayor porque el rojo tiene que destacar sin depender solo del color.
+            const geometry = new THREE.SphereGeometry(isHub ? 4.6 : 3.8, 10, 10);
+            const material = new THREE.MeshStandardMaterial({
+                color,
+                emissive: color,
+                emissiveIntensity: isHub ? 0.85 : 0.55,
+                metalness: 0.2,
+                roughness: 0.6
+            });
+            const mesh = new THREE.Mesh(geometry, material);
+            mesh.position.set(pos.x, pos.y, pos.z);
+            mesh.userData = {
+                label: node.label || node.id,
+                file: node.source_file || '',
+                community: node.community ?? 'sin comunidad',
+                stroke: strokeName,
+                hub: isHub
+            };
+            nodeGroup.add(mesh);
+        }
+
+        function drawConnections(sampleRate) {
+            const material = new THREE.LineBasicMaterial({
+                color: 0x3c3c3c, transparent: true, opacity: 0.16
+            });
+            const meshes = nodeGroup.children;
+            const count = Math.max(1, Math.floor(meshes.length * sampleRate));
+            for (let i = 0; i < count; i++) {
+                const a = meshes[Math.floor(Math.random() * meshes.length)];
+                const b = meshes[Math.floor(Math.random() * meshes.length)];
+                if (a !== b) {
+                    const g = new THREE.BufferGeometry().setFromPoints([a.position, b.position]);
+                    scene.add(new THREE.Line(g, material));
+                }
+            }
+        }
+
+        function updateStats(s) {
+            const top = s.groups.slice(0, 5).map(([id, ns]) => {
+                const sample = ns[0]?.source_file || '';
+                const folder = sample.split('/').slice(0, -1).join('/') || sample;
+                return `<div class="community-item">#${id} · ${ns.length} · <span style="color:#666">${folder}</span></div>`;
+            }).join('');
+
+            const droppedLine = s.dropped > 0
+                ? `<div class="stat-line accent">Sin hueco en rejilla: ${s.dropped}</div>`
+                : '';
+
+            document.getElementById('stats').innerHTML = `
+                <div class="stat-line">Nodos: <span class="warm">${s.total}</span></div>
+                <div class="stat-line">Colocados: <span class="warm">${s.placed}</span></div>
+                ${droppedLine}
+                <div class="stat-line"><span class="accent">Hubs (rojo)</span>: ${s.hubs}</div>
+                <div class="stat-line" style="margin-top:10px;border-top:1px solid #262626;padding-top:10px;">
+                    Barras — izq ${s.perStroke.left} · diag ${s.perStroke.diagonal} · der ${s.perStroke.right}
+                </div>
+                <div class="stat-line" style="font-size:14px;color:#4a4a4a;">
+                    Rejilla ${s.grid.cols}x${s.grid.rows}x${DEPTH} · ${s.grid.cells.length} LEDs
+                </div>
+                <div class="stat-line" style="margin-top:8px;">Comunidades: <span class="warm">${s.groups.length}</span></div>
+                <div style="margin-top:6px;">${top}</div>
+                <div class="stat-line" style="font-size:14px;margin-top:12px;color:#4a4a4a;">
+                    Arrastra para rotar · Scroll para zoom
+                </div>
+            `;
+        }
+
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+        renderer.domElement.addEventListener('mousemove', (event) => {
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+            raycaster.setFromCamera(mouse, camera);
+            const hits = raycaster.intersectObjects(nodeGroup.children);
+            const tooltip = document.getElementById('tooltip');
+            if (hits.length > 0) {
+                const d = hits[0].object.userData;
+                tooltip.style.display = 'block';
+                tooltip.style.left = (event.clientX + 14) + 'px';
+                tooltip.style.top = (event.clientY + 14) + 'px';
+                tooltip.innerHTML =
+                    `<strong style="color:${d.hub ? '#d71920' : '#f5f0e8'}">${d.label}</strong><br>` +
+                    `${d.file}<br><span style="color:#666">com. ${d.community} · barra ${d.stroke}</span>`;
+            } else {
+                tooltip.style.display = 'none';
+            }
+        });
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        (function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+        })();
+
+        loadGraph();
+    </script>
+</body>
+</html>
