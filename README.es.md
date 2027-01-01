@@ -9,6 +9,10 @@ vez de una nube de puntos.
 Los datos son reales — cada punto es una clase o función del proyecto, y las agrupaciones
 salen del clustering Leiden que calcula [graphify](https://github.com/Graphify-Labs/graphify).
 
+[![Ver el tráiler](docs/trailer.png)](https://github.com/ChichoXD/nothing-graph-viz/releases/download/trailer/trailer.mp4)
+
+**[Ver el tráiler](https://github.com/ChichoXD/nothing-graph-viz/releases/tag/trailer)** (32 s, con sonido; el grafo que sale es inventado)
+
 ## Las dos formas
 
 | | Forma | Qué codifica |
@@ -18,15 +22,21 @@ salen del clustering Leiden que calcula [graphify](https://github.com/Graphify-L
 
 ## Uso
 
-Hace falta un `graph.json` generado por graphify:
+Hace falta [Node.js](https://nodejs.org) y un `graph.json` generado por
+[graphify](https://github.com/Graphify-Labs/graphify) (necesita Python y
+[uv](https://docs.astral.sh/uv/)):
 
 ```bash
-graphify . --code-only
+uv tool install graphifyy      # o: pipx install graphifyy
+cd ruta/a/tu-proyecto
+graphify . --code-only         # crea graphify-out/graph.json
 ```
 
 Luego se combina la plantilla con esos datos:
 
 ```bash
+git clone https://github.com/ChichoXD/nothing-graph-viz
+cd nothing-graph-viz
 node build-n.js                    # usa ./graphify-out/graph.json
 node build-n.js ruta/a/graph.json  # o el que le pases
 ```

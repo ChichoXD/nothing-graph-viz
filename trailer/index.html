@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<meta charset="utf-8"><title>trailer</title>
+<style>body{margin:0;background:#000}canvas{width:100vw}</style>
+<canvas id="c"></canvas>
+<script type="module">
+import { DURATION, dots, lines, project, look, drawText } from './scene.js';
+const q = new URLSearchParams(location.search), num = (k, d) => +(q.get(k) ?? d);
+const W = num('w', 1920), H = num('h', 1080), FPS = num('fps', 60), SUB = num('sub', 16);
+const cv = document.getElementById('c'); cv.width = W; cv.height = H;
+const gl = cv.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: true });
+if (!gl.getExtension('EXT_color_buffer_float')) throw new Error('no float buffers');
+gl.getExtension('OES_texture_float_linear');
+
+const prog = (vs, fs) => {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type); gl.shaderSource(s, '#version 300 es\nprecision highp float;\n' + src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return new Proxy(p, { get: (_, n) => (n === 'p' ? p : gl.getUniformLocation(p, n)) });
+};
+const QUAD = 'vec2 k=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.;';
+const dotP = prog(`layout(location=0) in vec4 a; layout(location=1) in vec4 b; uniform vec2 res; uniform float w;
+  out vec2 uv; flat out vec4 col; flat out float R,S;
+  void main(){ ${QUAD} R=a.z+a.w; S=max(a.w,.7); float e=R+1.5; uv=k*e; float q=a.z/R; col=vec4(b.rgb,b.a*mix(q*q,1.,.06)*w);
+  gl_Position=vec4((a.xy+uv)/res*2.-1.,0,1); }`,
+  `in vec2 uv; flat in vec4 col; flat in float R,S; out vec4 o;
+  void main(){ float d=length(uv); float m=1.-smoothstep(R-S,R+.7,d); float a=col.a*m; vec2 n=uv/R;
+  float sh=mix(1.,.62+.5*clamp(dot(n,vec2(-.45,.6))+.5,0.,1.),clamp(1.-S/R*1.5,0.,1.)*.8); o=vec4(col.rgb*sh*a,a); }`);
+const lineP = prog(`layout(location=0) in vec4 a; layout(location=1) in vec4 b; uniform vec2 res; out float s,v;
+  void main(){ ${QUAD} vec2 d=normalize(a.zw-a.xy+1e-4),n=vec2(-d.y,d.x); float t=k.x*.5+.5; s=k.y; v=mix(b.x,b.y,t);
+  gl_Position=vec4((mix(a.xy,a.zw,t)+n*k.y*(b.z+1.))/res*2.-1.,0,1); }`,
+  `in float s,v; out vec4 o; void main(){ float a=v*(1.-s*s); o=vec4(vec3(.52,.5,.5)*a,0); }`);
+const FULL = `out vec2 uv; void main(){ vec2 p=vec2(gl_VertexID&1,gl_VertexID>>1)*2.; uv=p; gl_Position=vec4(p*2.-1.,0,1); }`;
+const copyP = prog(FULL, `in vec2 uv; uniform sampler2D tex; uniform float k; out vec4 o; void main(){ o=vec4(texture(tex,uv).rgb*k,1); }`);
+const blurP = prog(FULL, `in vec2 uv; uniform sampler2D tex; uniform vec2 d; out vec4 o;
+  void main(){ vec3 c=vec3(0); float s=0.; for(int i=-8;i<=8;i++){ float g=exp(-float(i*i)/22.); c+=texture(tex,uv+d*float(i)).rgb*g; s+=g; } o=vec4(c/s,1); }`);
+const endP = prog(FULL, `in vec2 uv; uniform sampler2D tex,b1,b2,b3,txt; uniform float flash,split,fade,seed; uniform vec2 res; out vec4 o;
+  vec3 S(vec2 p){ return texture(tex,p).rgb+.22*texture(b1,p).rgb+.26*texture(b2,p).rgb+.3*texture(b3,p).rgb; }
+  float h(vec2 p){ vec3 q=fract(vec3(p.xyx)*.1031+seed); q+=dot(q,q.yzx+33.33); return fract((q.x+q.y)*q.z); }
+  void main(){ vec2 d=(uv-.5); float r=dot(d,d); vec2 s=d*split*(.4+r*4.);
+  vec3 c=vec3(S(uv+s).r,S(uv).g,S(uv-s).b); c+=vec3(1.,.9,.88)*flash*(1.-r*1.4);
+  c=mix(c,1.-exp(-c*1.5),smoothstep(.55,1.1,c)); c*=1.-.75*r; c=pow(max(c,0.),vec3(.92));
+  c+=(h(gl_FragCoord.xy)-.5)*.014; vec4 t=texture(txt,vec2(uv.x,1.-uv.y)); c=max(c,0.)*(1.-t.a)+t.rgb; o=vec4(c*fade,1); }`);
+
+const target = (w, h, f = gl.RGBA16F) => {
+  const tex = gl.createTexture(), fb = gl.createFramebuffer(); gl.bindTexture(gl.TEXTURE_2D, tex); gl.texStorage2D(gl.TEXTURE_2D, 1, f, w, h);
+  for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.LINEAR);
+  for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  return { tex, fb, w, h };
+};
+const one = target(W, H), sum = target(W, H);
+const mips = [4, 10, 28].map(d => [target(Math.ceil(W / d), Math.ceil(H / d)), target(Math.ceil(W / d), Math.ceil(H / d))]);
+const vao = () => { const v = gl.createVertexArray(), b = gl.createBuffer(); gl.bindVertexArray(v); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  for (const i of [0, 1]) { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 32, i * 16); gl.vertexAttribDivisor(i, 1); } return { v, b }; };
+const dv = vao(), lv = vao(), none = gl.createVertexArray();
+const tc = new OffscreenCanvas(W, H), tg = tc.getContext('2d'), tt = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, tt); for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.LINEAR);
+for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, p, gl.CLAMP_TO_EDGE);
+const use = (p, t) => { gl.useProgram(p.p); gl.bindFramebuffer(gl.FRAMEBUFFER, t ? t.fb : null); gl.viewport(0, 0, t ? t.w : W, t ? t.h : H); };
+const bind = (i, t) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t); };
+const batch = (b, data, n) => { gl.bindVertexArray(b.v); gl.bindBuffer(gl.ARRAY_BUFFER, b.b); gl.bufferData(gl.ARRAY_BUFFER, data.subarray(0, n * 8), gl.STREAM_DRAW); gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n); };
+const full = () => { gl.bindVertexArray(none); gl.drawArrays(gl.TRIANGLES, 0, 3); };
+
+function render(t) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sum.fb); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  // motion blur: average SUB moments of a 180 degree shutter
+  for (let i = 0; i < SUB; i++) {
+    const n = project(t + ((i + 0.5) / SUB - 0.5) * 0.5 / 60, W, H);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, one.fb); gl.viewport(0, 0, W, H); gl.clear(gl.COLOR_BUFFER_BIT); gl.enable(gl.BLEND);
+    if (n.lines) { gl.blendFunc(gl.ONE, gl.ONE); use(lineP, one); gl.uniform2f(lineP.res, W, H); batch(lv, lines, n.lines); }
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); use(dotP, one); gl.uniform2f(dotP.res, W, H); gl.uniform1f(dotP.w, 1); batch(dv, dots, n.dots);
+    gl.blendFunc(gl.ONE, gl.ONE); use(copyP, sum); bind(0, one.tex); gl.uniform1i(copyP.tex, 0); gl.uniform1f(copyP.k, 1 / SUB); full();
+  }
+  gl.disable(gl.BLEND);
+  let src = sum;
+  for (const [a, b] of mips) {
+    use(blurP, a); gl.uniform1i(blurP.tex, 0); bind(0, src.tex); gl.uniform2f(blurP.d, 1 / a.w, 0); full();
+    use(blurP, b); bind(0, a.tex); gl.uniform2f(blurP.d, 0, 1 / a.h); full(); src = b;
+  }
+  drawText(tg, t, W, H);
+  use(endP, null); const l = look(t);
+  bind(4, tt); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tc);
+  [sum.tex, mips[0][1].tex, mips[1][1].tex, mips[2][1].tex].forEach((x, i) => bind(i, x));
+  ['tex', 'b1', 'b2', 'b3', 'txt'].forEach((n, i) => gl.uniform1i(endP[n], i));
+  for (const k of ['flash', 'split', 'fade']) gl.uniform1f(endP[k], l[k]);
+  gl.uniform1f(endP.seed, (Math.round(t * 60) * 0.137) % 1); gl.uniform2f(endP.res, W, H); full();
+}
+
+if (q.has('render')) {
+  try {
+    const list = q.get('times') ? q.get('times').split(',').map(Number) : Array.from({ length: Math.round(DURATION * FPS) }, (_, i) => i / FPS);
+    const buf = new Uint8Array(W * H * 4); let pending = null;
+    for (const t of list) {
+      render(t); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      const body = buf.slice(); await pending; pending = fetch('/frame', { method: 'POST', body });
+    }
+    await pending; await fetch('/done', { method: 'POST', body: 'ok ' + gl.getParameter(gl.RENDERER) });
+  } catch (e) { await fetch('/done', { method: 'POST', body: 'ERROR ' + e.stack }); }
+} else {
+  // plain preview in real time: open through `node render.js --preview`
+  const t0 = performance.now(); (function loop() { render(((performance.now() - t0) / 1000) % DURATION); requestAnimationFrame(loop); })();
+}
+</script>
